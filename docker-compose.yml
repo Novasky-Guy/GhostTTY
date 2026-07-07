@@ -1,0 +1,105 @@
+# GhostTTY -- contained SSH honeypot + read-only log dashboard.
+#
+# Security model (see README for the full write-up):
+#   * The honeypot never executes attacker input -- the shell is fully emulated.
+#   * "Can't download anything" is guaranteed at the application layer: the
+#     emulated shell never performs real network I/O (wget/curl/apt/git are
+#     faked and only logged). The honeypot is on its own bridge network so it
+#     is reachable AND sees the attacker's real source IP -- both essential for
+#     a honeypot. For defense-in-depth egress blocking on a production Linux
+#     host, see the "Blocking egress" section in the README (host firewall).
+#   * honeypot runs unprivileged, read-only rootfs, all caps dropped,
+#     no-new-privileges, with CPU/mem/PID limits.
+#   * The dashboard only mounts the logs volume read-only and is published to
+#     127.0.0.1 -- do not expose it to the internet.
+
+services:
+  honeypot:
+    build: ./honeypot
+    image: ghosttty/honeypot:latest
+    container_name: ghosttty-honeypot
+    restart: unless-stopped
+    labels:
+      # Don't let watchtower (if present) auto-update this locally-built image.
+      - "com.centurylinklabs.watchtower.enable=false"
+    # Host port -> container 2222. Default 2222; set GHOSTTTY_HOST_PORT=22 in
+    # .env to pose as a real SSH port (keep your admin sshd on another port!).
+    ports:
+      - "${GHOSTTTY_HOST_PORT:-2222}:2222"
+    environment:
+      GHOSTTTY_HOSTNAME: "${GHOSTTTY_HOSTNAME:-ubuntu-2204}"
+      GHOSTTTY_AUTH_MODE: "${GHOSTTTY_AUTH_MODE:-accept_all}"
+      GHOSTTTY_AUTH_REJECT_FIRST_N: "${GHOSTTTY_AUTH_REJECT_FIRST_N:-0}"
+      GHOSTTTY_SESSION_TIMEOUT: "${GHOSTTTY_SESSION_TIMEOUT:-600}"
+      GHOSTTTY_LOG_DIR: "/data/logs"
+      HOME: "/tmp"
+    volumes:
+      - logs:/data/logs
+      - keys:/keys
+    networks:
+      - edge
+    # --- containment / hardening ---
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 200
+    mem_limit: 256m
+    cpus: 0.75
+    ulimits:
+      nofile:
+        soft: 1024
+        hard: 2048
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  dashboard:
+    build: ./dashboard
+    image: ghosttty/dashboard:latest
+    container_name: ghosttty-dashboard
+    restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=false"
+    depends_on:
+      - honeypot
+    # Bound to localhost ONLY. Put it behind a VPN/SSH tunnel for remote access.
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      GHOSTTTY_LOG_DIR: "/data/logs"
+      DASHBOARD_REFRESH: "${DASHBOARD_REFRESH:-10}"
+      DASHBOARD_USER: "${DASHBOARD_USER:-}"
+      DASHBOARD_PASS: "${DASHBOARD_PASS:-}"
+    volumes:
+      - logs:/data/logs:ro   # read-only view of the honeypot's logs
+    networks:
+      - dashnet
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 100
+    mem_limit: 256m
+    cpus: 0.5
+
+networks:
+  # The honeypot's own bridge. Isolated from other compose projects but with
+  # normal connectivity so published ports work and the real client IP is
+  # preserved. See README "Blocking egress" for optional host-firewall rules.
+  edge:
+    driver: bridge
+  dashnet:
+    driver: bridge
+
+volumes:
+  logs:
+  keys:
